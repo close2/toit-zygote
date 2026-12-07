@@ -1,5 +1,26 @@
 # Changelog
 
+## v2.0.1 - 2026-12-07
+
+### Fixed
+- Strip any leading `flash:` URI scheme in `DevicePlatform.list-flash-regions`,
+  `DevicePlatform.delete-flash-region`, and `ModeState.factory-reset` so
+  `storage.Region.delete --flash` does not receive double `flash:flash:` URIs.
+- Close `storage.Bucket` handles opened by `complete-pending-factory-reset` and
+  `erase-store_` in `finally` blocks instead of leaking them.
+- Keep `reset-pending` persisted across reboot in
+  `ModeState.complete-pending-factory-reset` when erasing a store, bucket, or
+  flash region fails (such as `ALREADY_IN_USE` for open flash regions before
+  reboot) so the post-reboot startup pass retries and finishes deletion.
+- Flush `ResponseWriter` and cleanly close the client socket before closing the
+  listening socket and returning credentials from `Portal.run`, then close the
+  HTTP server before returning.
+- Update `/portal.json`'s `notice` field on rejected `POST /` form/setup-code
+  submissions (`400`, `403`, `429`), return `{"error": "..."}` as
+  `application/json` when `index.html` is gzipped (unless `Accept: text/html`
+  is sent) or when `Accept: application/json` is requested, and skip the
+  missing `{{setup-code-field}}` startup warning for gzipped `index.html`.
+
 ## v2.0.0 - 2026-12-07
 
 ### Breaking changes
