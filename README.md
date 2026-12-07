@@ -229,7 +229,11 @@ to the setup container:
 Assets may be pre-compressed with `gzip` (detected by the `0x1f 0x8b` header
 and served with `Content-Encoding: gzip`). Template substitution does not run
 on gzipped `index.html`; fetch `/access-points.json` and `/portal.json` via
-JavaScript instead.
+JavaScript instead. Rejected `POST /` submissions (`400`, `403`, `429`) update
+`/portal.json`'s `notice` field and return `{"error": "..."}`
+(`application/json`) when `index.html` is gzipped (unless the request sends
+`Accept: text/html`, as in a native `<form>` navigation) or when
+`Accept: application/json` is requested.
 
 > [!NOTE]
 > Credentials must be submitted with `POST` (`application/x-www-form-urlencoded`).

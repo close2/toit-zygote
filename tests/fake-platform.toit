@@ -27,6 +27,8 @@ class FakePlatform implements mode.Platform:
   validation-check-throws/bool := false
   regions/List := []
   deleted-regions/List := []
+  in-use-regions/Set := {}
+  opened-buckets/List := []
 
   constructor:
     prefix_ = "test-$(counter_++)-$(random)"
@@ -54,12 +56,15 @@ class FakePlatform implements mode.Platform:
     if wifi-reset-throws: throw "WiFi unavailable"
 
   open-bucket path/string -> storage.Bucket:
-    return storage.Bucket.open --ram "$prefix_/$path"
+    bucket := storage.Bucket.open --ram "$prefix_/$path"
+    opened-buckets.add bucket
+    return bucket
 
   list-flash-regions -> List:
     return regions.copy
 
   delete-flash-region path/string -> none:
+    if in-use-regions.contains path: throw "ALREADY_IN_USE"
     deleted-regions.add path
     regions.remove path
 

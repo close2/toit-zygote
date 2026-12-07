@@ -187,7 +187,7 @@ Serves the default page or the bundled assets and returns the submitted
 class Portal:
   access-points_/List
   guard_/SetupCodeGuard
-  notice_/string?
+  notice_/string? := ?
   assets_/Map
   logger_/log.Logger
   access-points-html_/string
@@ -215,7 +215,7 @@ class Portal:
     access-points-json_ = json.encode (access-points_.map: {"ssid": it.ssid, "rssi": it.rssi})
     if guard_.is-required and assets_.contains "index.html":
       index := assets_["index.html"]
-      if index is ByteArray and not (index.to-string-non-throwing.contains "{{setup-code-field}}"):
+      if index is ByteArray and not is-gzipped_ index and not (index.to-string-non-throwing.contains "{{setup-code-field}}"):
         logger_.warn "custom index.html lacks {{setup-code-field}}; the setup code cannot be entered"
 
   /** Runs the portal on $network at $port until credentials are submitted. */
@@ -232,17 +232,27 @@ class Portal:
     server := http.Server --max-tasks=MAX-TASKS_ --read-timeout=READ-TIMEOUT_ --logger=logger_
     result/Credentials? := null
     try:
-      // Closing the socket from the handler stops the server. That makes
-      // `listen` throw, which is expected once we have a result.
+      // Closing the socket from the handler stops `accept` in `listen`. That
+      // makes `listen` throw, which is expected once we have a result.
       catch --unwind=(: not result):
         server.listen socket:: | request/http.Request writer/http.ResponseWriter |
           credentials := handle request writer
+          // Flush the HTTP response before signaling completion, because
+          // `http.Server` runs handlers in child tasks when `max-tasks > 1`
+          // and only closes `writer` after the callback returns.
+          catch: writer.close
           // Concurrent requests must not overwrite the first result.
           if credentials and not result:
+            client-socket/tcp.Socket? := null
+            catch: client-socket = writer.detach
+            if client-socket:
+              catch: client-socket.out.close
+              catch: client-socket.close
             result = credentials
             socket.close
     finally:
       catch: socket.close
+    if result: catch: server.close
     if not result: throw "portal stopped without credentials"
     return result
 
@@ -325,11 +335,11 @@ class Portal:
     if body.is-valid-string-content:
       catch: parameters = (url.QueryString.parse "?$body.to-string").parameters
     if not parameters:
-      write-index_ writer http.STATUS-BAD-REQUEST "Invalid form data."
+      write-submit-error_ request writer http.STATUS-BAD-REQUEST "Invalid form data."
       return null
 
     if guard_.is-locked:
-      write-index_ writer http.STATUS-TOO-MANY-REQUESTS
+      write-submit-error_ request writer http.STATUS-TOO-MANY-REQUESTS
           "Too many wrong setup codes. Restart the device to try again."
       return null
     if not guard_.check (parameters.get "setup-code"):
@@ -337,20 +347,45 @@ class Portal:
       message := guard_.is-locked
           ? "Too many wrong setup codes. Restart the device to try again."
           : "Wrong setup code."
-      write-index_ writer http.STATUS-FORBIDDEN message
+      write-submit-error_ request writer http.STATUS-FORBIDDEN message
       return null
 
     credentials := Credentials.parse parameters --if-error=: | error/string |
-      write-index_ writer http.STATUS-BAD-REQUEST error
+      write-submit-error_ request writer http.STATUS-BAD-REQUEST error
       return null
 
-    headers := writer.headers
-    headers.set "Content-Type" "text/html; charset=utf-8"
-    writer.out.write (substitute_ DEFAULT-CONNECTING_ {
+    body-bytes := (substitute_ DEFAULT-CONNECTING_ {
       "ssid": escape-html credentials.ssid,
       "css-link": css-link_,
-    })
+    }).to-byte-array
+    headers := writer.headers
+    headers.set "Content-Type" "text/html; charset=utf-8"
+    headers.set "Content-Length" "$body-bytes.size"
+    writer.out.write body-bytes
     return credentials
+
+  write-submit-error_ request/http.Request writer/http.ResponseWriter status/int message/string -> none:
+    notice_ = message
+    accept := request.headers.single "Accept"
+    wants-json := accept != null and (accept.to-ascii-lower.contains "application/json")
+    has-gzipped-index := is-gzipped_ (assets_.get "index.html")
+    if wants-json or (has-gzipped-index and not accepts-html_ request):
+      write-json_ writer status {"error": message}
+      return
+    write-index_ writer status message
+
+  write-json_ writer/http.ResponseWriter status/int payload/any -> none:
+    bytes := json.encode payload
+    writer.headers.set "Content-Type" "application/json"
+    writer.headers.set "Content-Length" "$bytes.size"
+    if status != http.STATUS-OK: writer.write-headers status
+    writer.out.write bytes
+
+  static accepts-html_ request/http.Request -> bool:
+    accept := request.headers.single "Accept"
+    if not accept: return false
+    lower := accept.to-ascii-lower
+    return (lower.contains "text/html") and not (lower.contains "application/json")
 
   write-index_ writer/http.ResponseWriter status/int message/string? -> none:
     substitutions := {

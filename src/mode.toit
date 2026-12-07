@@ -119,6 +119,14 @@ interface Platform:
   /** Deletes the flash region with the given $path. */
   delete-flash-region path/string -> none
 
+FLASH-REGION-PREFIX_ ::= "$storage.Region.SCHEME-FLASH:"
+
+/** Strips a leading `flash:` URI scheme from $path if present. */
+strip-flash-scheme_ path/string -> string:
+  if path.starts-with FLASH-REGION-PREFIX_:
+    return path[FLASH-REGION-PREFIX_.size..]
+  return path
+
 /** The $Platform implementation for real devices. */
 class DevicePlatform implements Platform:
   is-validation-pending -> bool:
@@ -151,10 +159,10 @@ class DevicePlatform implements Platform:
     return storage.Bucket.open --flash path
 
   list-flash-regions -> List:
-    return storage.Region.list --flash
+    return (storage.Region.list --flash).map: strip-flash-scheme_ it
 
   delete-flash-region path/string -> none:
-    storage.Region.delete --flash path
+    storage.Region.delete --flash (strip-flash-scheme_ path)
 
 /**
 The persistent zygote state.
@@ -333,9 +341,10 @@ class ModeState:
         throw "INVALID_ARGUMENT: bucket keys must be a list of strings"
     if (regions.any: it is not string):
       throw "INVALID_ARGUMENT: region paths must be strings"
+    normalized-regions := regions.map: strip-flash-scheme_ it
     bucket_[RESET-PENDING-KEY_] = {
       "buckets": buckets,
-      "regions": regions,
+      "regions": normalized-regions,
       "all-flash-regions": all-flash-regions,
     }
     complete-pending-factory-reset
@@ -353,27 +362,69 @@ class ModeState:
     if plan is not Map: return false
     logger_.warn "performing factory reset"
 
+    failed := false
+    made-progress := false
+
     stores := bucket_.get STORES-KEY_ --if-absent=: []
+    remaining-stores := []
     stores.do: | path/string |
-      catch --trace: erase-store_ path
+      exception := catch --trace: erase-store_ path
+      if exception:
+        remaining-stores.add path
+        failed = true
 
     buckets := plan.get "buckets" --if-absent=: {:}
+    remaining-buckets := {:}
     buckets.do: | path/string keys/List |
-      catch --trace:
+      exception := catch --trace:
         bucket := platform_.open-bucket path
-        keys.do: bucket.remove it
+        try:
+          keys.do: bucket.remove it
+        finally:
+          bucket.close
+      if exception:
+        remaining-buckets[path] = keys
+        failed = true
+      else:
+        made-progress = true
 
+    all-flash-regions := (plan.get "all-flash-regions") == true
     regions := plan.get "regions" --if-absent=: []
-    if plan.get "all-flash-regions": regions = platform_.list-flash-regions
+    if all-flash-regions: regions = platform_.list-flash-regions
+    remaining-regions := []
     regions.do: | path/string |
-      catch --trace: platform_.delete-flash-region path
+      normalized := strip-flash-scheme_ path
+      // A region still open in the calling container throws ALREADY_IN_USE
+      // before reboot; defer it so the post-reboot pass deletes it.
+      exception := catch --trace=(: it != "ALREADY_IN_USE"):
+        platform_.delete-flash-region normalized
+      if exception:
+        logger_.warn "flash region deletion deferred" --tags={"region": normalized, "error": "$exception"}
+        if not all-flash-regions: remaining-regions.add normalized
+        failed = true
+      else if not all-flash-regions:
+        made-progress = true
 
     // The WiFi service is unavailable on the host. Log and continue.
     catch --trace: platform_.reset-wifi
 
-    bucket_.remove STORES-KEY_
+    if remaining-stores.is-empty:
+      bucket_.remove STORES-KEY_
+    else:
+      bucket_[STORES-KEY_] = remaining-stores
     bucket_.remove STATE-KEY_
     bucket_.remove WIFI-CONFIGURED-KEY_
+
+    if failed:
+      if made-progress:
+        bucket_[RESET-PENDING-KEY_] = {
+          "buckets": remaining-buckets,
+          "regions": remaining-regions,
+          "all-flash-regions": all-flash-regions,
+        }
+      logger_.warn "factory reset incomplete; will retry on next boot"
+      return false
+
     // Remove the plan last, so an interrupted reset is resumed.
     bucket_.remove RESET-PENDING-KEY_
     logger_.warn "factory reset completed"
@@ -381,9 +432,12 @@ class ModeState:
 
   erase-store_ path/string -> none:
     bucket := platform_.open-bucket path
-    keys := bucket.get STORE-INDEX-KEY --if-absent=: []
-    keys.do: bucket.remove it
-    bucket.remove STORE-INDEX-KEY
+    try:
+      keys := bucket.get STORE-INDEX-KEY --if-absent=: []
+      keys.do: bucket.remove it
+      bucket.remove STORE-INDEX-KEY
+    finally:
+      bucket.close
 
 /**
 The key under which a `ConfigStore` records the keys it has written.

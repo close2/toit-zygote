@@ -59,11 +59,14 @@ class PortalFixture:
     finally:
       client.close
 
-  post body/string --content-type/string="application/x-www-form-urlencoded" -> Response:
+  post body/string
+      --content-type/string="application/x-www-form-urlencoded"
+      --accept/string="" -> Response:
     client := http.Client network
     try:
       headers := http.Headers
       if content-type != "": headers.set "Content-Type" content-type
+      if accept != "": headers.set "Accept" accept
       response := client.post body.to-byte-array
           --host="127.0.0.1"
           --port=port
@@ -98,6 +101,8 @@ main:
   test-setup-code
   test-custom-assets
   test-concurrent-requests
+  test-flush-before-return
+  test-gzipped-index-errors
 
 test-helpers:
   expect-equals "&lt;a href=&quot;x&quot;&gt;&amp;&#39;" (escape-html "<a href=\"x\">&'")
@@ -267,3 +272,90 @@ test-concurrent-requests:
     result := fixture.result.get
     expect result is Credentials
     expect-equals "race" result.ssid
+
+test-flush-before-return:
+  5.repeat:
+    network := net.open
+    socket := network.tcp-listen 0
+    port := socket.local-address.port
+    portal := Portal ACCESS-POINTS --assets={:}
+    done := monitor.Latch
+    task::
+      exception := catch:
+        result := portal.run --socket=socket
+        // Immediately tear down the network interface without sleeping.
+        network.close
+        done.set result
+      if exception:
+        catch: network.close
+        done.set exception
+
+    client-network := net.open
+    client := http.Client client-network
+    try:
+      headers := http.Headers
+      headers.set "Content-Type" "application/x-www-form-urlencoded"
+      response := client.post "ssid=flush-net&password=secretpass".to-byte-array
+          --host="127.0.0.1"
+          --port=port
+          --path="/"
+          --headers=headers
+      expect-equals 200 response.status-code
+      bytes := #[]
+      while chunk := response.body.read: bytes += chunk
+      body := bytes.to-string-non-throwing
+      expect (body.contains "Connecting to flush-net...")
+      expect (body.ends-with "</html>\n")
+      credentials := done.get
+      expect credentials is Credentials
+      expect-equals "flush-net" credentials.ssid
+    finally:
+      client.close
+      client-network.close
+      catch: network.close
+
+test-gzipped-index-errors:
+  target := CapturingTarget
+  logger := log.Logger log.INFO-LEVEL target
+  guard := SetupCodeGuard "123456" --max-attempts=2
+  assets := {
+    "index.html": #[0x1f, 0x8b, 0x08, 0x00],
+  }
+  with-portal (Portal ACCESS-POINTS --assets=assets --guard=guard --logger=logger): | fixture/PortalFixture |
+    target.messages.do:
+      expect-not (it.contains "lacks {{setup-code-field}}")
+
+    // Invalid form values with valid setup code -> 400 JSON + notice updated.
+    response := fixture.post "ssid=a&password=short&setup-code=123456"
+    expect-equals 400 response.status
+    expect-equals "application/json" (response.headers.single "Content-Type")
+    expect-null (response.headers.single "Content-Encoding")
+    decoded := json.decode response.body.to-byte-array
+    expect (decoded["error"].contains "8 to 63 characters")
+    portal-json := json.decode (fixture.get "/portal.json").body.to-byte-array
+    expect-equals decoded["error"] portal-json["notice"]
+
+    // Wrong setup code -> 403 JSON + notice updated.
+    response = fixture.post "ssid=a&password=&setup-code=000000"
+    expect-equals 403 response.status
+    expect-equals "application/json" (response.headers.single "Content-Type")
+    decoded = json.decode response.body.to-byte-array
+    expect-equals "Wrong setup code." decoded["error"]
+    portal-json = json.decode (fixture.get "/portal.json").body.to-byte-array
+    expect-equals "Wrong setup code." portal-json["notice"]
+
+    // Native <form> navigation (Accept: text/html) serves gzipped index.html
+    // and still updates /portal.json notice.
+    response = fixture.post "ssid=a&password=&setup-code=111111"
+        --accept="text/html,application/xhtml+xml"
+    expect-equals 403 response.status
+    expect-equals "gzip" (response.headers.single "Content-Encoding")
+    portal-json = json.decode (fixture.get "/portal.json").body.to-byte-array
+    expect-equals "Too many wrong setup codes. Restart the device to try again." portal-json["notice"]
+
+    // Locked out -> 429 JSON.
+    response = fixture.post "ssid=a&password=&setup-code=123456"
+    expect-equals 429 response.status
+    expect-equals "application/json" (response.headers.single "Content-Type")
+    decoded = json.decode response.body.to-byte-array
+    expect-equals "Too many wrong setup codes. Restart the device to try again." decoded["error"]

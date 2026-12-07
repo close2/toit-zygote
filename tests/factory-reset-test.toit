@@ -3,6 +3,7 @@
 // be found in the LICENSE file.
 
 import expect show *
+import system.storage
 
 import zygote show ConfigStore
 import zygote.mode as mode
@@ -14,6 +15,8 @@ main:
   test-factory-reset
   test-reset-without-reboot-and-failing-wifi
   test-all-flash-regions
+  test-device-platform-flash-regions
+  test-in-use-region-retried-after-reboot
   test-interrupted-reset
   test-invalid-arguments
 
@@ -58,10 +61,14 @@ test-factory-reset:
   state.run-setup
   expect-not state.is-running
   reboots-before := platform.reboots
+  platform.opened-buckets.clear
 
   state.factory-reset
       --buckets={"legacy-bucket": ["api-key", "missing-key"]}
       --regions=["log-region"]
+
+  expect-equals 3 platform.opened-buckets.size
+  expect (platform.opened-buckets.every: it.is-closed)
 
   expect-equals reboots-before + 1 platform.reboots
   expect-equals 1 platform.wifi-resets
@@ -95,6 +102,79 @@ test-all-flash-regions:
   platform.regions = ["a", "b", "c"]
   state.factory-reset --all-flash-regions --no-reboot
   expect-equals ["a", "b", "c"] platform.deleted-regions
+
+test-device-platform-flash-regions:
+  platform := mode.DevicePlatform
+  suffix := "$(random)"
+  name1 := "zygote-test-r1-$suffix"
+  name2 := "zygote-test-r2-$suffix"
+  r1/storage.Region? := storage.Region.open --flash name1 --capacity=4096
+  r2/storage.Region? := storage.Region.open --flash name2 --capacity=4096
+  try:
+    expect-throw "ALREADY_IN_USE": platform.delete-flash-region name1
+    r1.close
+    r1 = null
+    r2.close
+    r2 = null
+
+    listed := platform.list-flash-regions
+    expect (listed.contains name1)
+    expect (listed.contains name2)
+    expect-not (listed.any: it.starts-with "flash:")
+
+    platform.delete-flash-region name1
+    platform.delete-flash-region "flash:$name2"
+
+    after := platform.list-flash-regions
+    expect-not (after.contains name1)
+    expect-not (after.contains name2)
+    raw := storage.Region.list --flash
+    expect-not (raw.contains "flash:$name1")
+    expect-not (raw.contains "flash:$name2")
+  finally:
+    if r1: catch: r1.close
+    if r2: catch: r2.close
+    catch: storage.Region.delete --flash name1
+    catch: storage.Region.delete --flash name2
+
+test-in-use-region-retried-after-reboot:
+  // --all-flash-regions keeps the plan pending when a region is in use.
+  state := fake-state
+  platform := fake-platform state
+  store := ConfigStore.open "com.example.app" --state=state
+  store["k"] = "v"
+  state.mark-wifi-configured
+  platform.regions = ["open-region", "closed-region"]
+  platform.in-use-regions.add "open-region"
+
+  state.factory-reset --all-flash-regions
+  expect-equals 1 platform.reboots
+  expect-equals ["closed-region"] platform.deleted-regions
+  expect-null (store.get "k")
+  expect-not state.has-wifi-configuration
+
+  // After reboot, the region handle is released and the retry deletes it.
+  platform.in-use-regions.clear
+  resumed := mode.ModeState --platform=platform
+  expect resumed.complete-pending-factory-reset
+  expect-equals ["closed-region", "open-region"] platform.deleted-regions
+  expect-not resumed.complete-pending-factory-reset
+
+  // Explicit --regions (including flash: URI) also retries only remaining regions.
+  state = fake-state
+  platform = fake-platform state
+  platform.regions = ["open-region", "closed-region"]
+  platform.in-use-regions.add "open-region"
+
+  state.factory-reset --regions=["flash:open-region", "closed-region"]
+  expect-equals 1 platform.reboots
+  expect-equals ["closed-region"] platform.deleted-regions
+
+  platform.in-use-regions.clear
+  resumed = mode.ModeState --platform=platform
+  expect resumed.complete-pending-factory-reset
+  expect-equals ["closed-region", "open-region"] platform.deleted-regions
+  expect-not resumed.complete-pending-factory-reset
 
 test-interrupted-reset:
   state := fake-state
