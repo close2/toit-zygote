@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.0.0 - 2026-12-07
 
 ### Breaking changes
 - `run-captive-portal-setup` now takes a `SetupConfig` with an explicit
@@ -12,7 +12,7 @@
 - Captive portal credential submission now requires `POST` with
   `application/x-www-form-urlencoded`; `GET` submissions with `ssid` or
   `password` query parameters are rejected with `405 Method Not Allowed`.
-- `http` dependency bumped to `^2.12.0`.
+- `http` dependency bumped to `^2.16.0`.
 
 ### Deprecated
 - `run-captive-portal-setup --ssid --password` is retained as a deprecated
