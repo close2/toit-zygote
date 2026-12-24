@@ -333,7 +333,12 @@ class Portal:
 
     parameters/Map? := null
     if body.is-valid-string-content:
-      catch: parameters = (url.QueryString.parse "?$body.to-string").parameters
+      catch:
+        form := body.to-string
+        // Newer SDKs don't throw in QueryString.parse for malformed percent
+        // encoding, but $url.decode still does.
+        url.decode form
+        parameters = (url.QueryString.parse "?$form").parameters
     if not parameters:
       write-submit-error_ request writer http.STATUS-BAD-REQUEST "Invalid form data."
       return null
