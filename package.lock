@@ -1,4 +1,4 @@
-sdk: ^2.0.0-alpha.190
+sdk: ^2.0.0-alpha.199
 prefixes:
   dns_simple_server: github.com/toitlang/pkg-dns-simple-server-0
   http: github.com/toitlang/pkg-http-2
