@@ -1,4 +1,4 @@
-sdk: ^2.0.0-alpha.195
+sdk: ^2.0.0-alpha.199
 prefixes:
   ntp: github.com/toitlang/pkg-ntp-1
   zygote: toit-zygote
