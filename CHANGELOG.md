@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.0.2 - 2026-12-25
+
+### Changed
+- Require SDK v2.0.0-alpha.199 or newer. The dependencies already needed it.
+
+### Fixed
+- Reject setup forms with malformed percent encoding (`400`) with newer SDKs
+  too, instead of continuing with wrong values.
+
 ## v2.0.1 - 2026-12-07
 
 ### Fixed
